@@ -1,6 +1,3 @@
-# AgriSmart-2.0
-with edge fog cloud implementation
-
 # AgriSmart 2.0
 
 Smart Agriculture and Precision Farming Management System, built for EEI5376 Embedded Systems and IoT. Sensors and pumps are **simulated**.
