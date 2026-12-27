@@ -1,0 +1,113 @@
+"""Fog layer: WebSocket server for devices (8765) + Flask /control (5000)."""
+import asyncio
+import json
+import threading
+
+import requests
+import websockets
+from flask import Flask, jsonify, request
+from flask_cors import CORS
+
+CLOUD_URL = 'http://127.0.0.1:5001/api/readings'  # your current app.py
+LOW, HIGH = 30, 60  # Auto mode: pump ON below LOW, OFF above HIGH
+
+app = Flask(__name__)
+CORS(app)
+
+clients = set()
+last_values = {}                        # (sensor, field) -> value
+modes = {f: 'MANUAL' for f in 'ABCD'}
+loop = None                             # the WebSocket event loop
+
+
+async def send_pump(field, state):
+    message = json.dumps({'field': field, 'pump': state})
+    for ws in list(clients):
+        try:
+            await ws.send(message)
+        except websockets.exceptions.ConnectionClosed:
+            clients.discard(ws)
+    print('Command sent:', message)
+
+
+async def auto_control(field, moisture):
+    if moisture < LOW:
+        await send_pump(field, 'ON')
+    elif moisture > HIGH:
+        await send_pump(field, 'OFF')
+
+
+def forward_to_cloud(reading):
+    try:
+        response = requests.post(CLOUD_URL, json=reading, timeout=5)
+        response.raise_for_status()
+        return True
+    except requests.RequestException as error:
+        print('Cloud error:', error)
+        return False
+
+
+async def handle_device(websocket):
+    print('Device connected')
+    clients.add(websocket)
+    try:
+        async for message in websocket:
+            try:
+                reading = json.loads(message)
+                sensor, field = reading['sensor'], reading['field']
+                value = float(reading['value'])
+            except (ValueError, KeyError, TypeError):
+                print('Ignored bad message:', message)
+                continue
+
+            # Filtering: send only changes (every motion detection counts)
+            key = (sensor, field)
+            if last_values.get(key) != value or (sensor == 'motion' and value):
+                if await asyncio.to_thread(forward_to_cloud, reading):
+                    last_values[key] = value
+
+            if sensor == 'soil_moisture' and modes.get(field) == 'AUTO':
+                await auto_control(field, value)
+    except websockets.exceptions.ConnectionClosed:
+        pass
+    finally:
+        clients.discard(websocket)
+        print('Device disconnected')
+
+
+@app.route('/control', methods=['PUT'])
+def control():
+    data = request.get_json(silent=True) or {}
+    field = data.get('field')
+    command = str(data.get('command', '')).upper()
+    if field not in modes or command not in ('ON', 'OFF', 'AUTO'):
+        return jsonify({'error': 'field must be A-D; command ON, OFF or AUTO'}), 400
+    if not clients:
+        return jsonify({'error': 'No device connected'}), 503
+
+    if command == 'AUTO':
+        modes[field] = 'AUTO'
+        moisture = last_values.get(('soil_moisture', field))
+        task = auto_control(field, moisture) if moisture is not None else None
+    else:
+        modes[field] = 'MANUAL'
+        task = send_pump(field, command)
+    if task:
+        # Flask runs in another thread, so hand the send to the WebSocket loop
+        asyncio.run_coroutine_threadsafe(task, loop).result(timeout=5)
+    return jsonify({'field': field, 'command': command, 'mode': modes[field]})
+
+
+async def main():
+    global loop
+    loop = asyncio.get_running_loop()
+    threading.Thread(
+        target=lambda: app.run(host='127.0.0.1', port=5000), daemon=True
+    ).start()
+    async with websockets.serve(handle_device, '127.0.0.1', 8765):
+        print('Fog WebSocket server on ws://127.0.0.1:8765')
+        await asyncio.Future()
+
+
+if __name__ == '__main__':
+    asyncio.run(main())
