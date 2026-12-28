@@ -30,11 +30,45 @@ async def send_pump(field, state):
     print('Command sent:', message)
 
 
-async def auto_control(field, moisture):
+async def old_auto(field, moisture):
     if moisture < LOW:
         await send_pump(field, 'ON')
     elif moisture > HIGH:
         await send_pump(field, 'OFF')
+
+
+CLOUD = CLOUD_URL.rsplit('/', 1)[0]
+
+
+def load_setup():
+    """Get registered devices and irrigation mode from the cloud."""
+    fields = requests.get(CLOUD + '/fields', timeout=5).json()
+    letters = {f['name']: l for l, f in zip('ABCD', sorted(fields, key=lambda f: f['id']))}
+    mode = requests.get(CLOUD + '/irrigation-mode', timeout=5).json()['mode']
+    devices = [{'id': d['id'], 'field': letters.get(d['field'], ''), 'metrics': list(d['readings'])}
+               for d in requests.get(CLOUD + '/devices', timeout=5).json() if d['status'] == 'Active']
+    return mode, devices
+
+
+async def sync_device(websocket):
+    while True:
+        try:
+            mode, devices = await asyncio.to_thread(load_setup)
+            modes.update({f: mode for f in modes})
+            await websocket.send(json.dumps({'devices': devices}))
+        except (requests.RequestException, ValueError, KeyError) as error:
+            print('Setup failed:', error)
+        await asyncio.sleep(20)
+
+
+async def auto_control(field, moisture):
+    if field not in modes or LOW <= moisture <= HIGH:
+        return
+    on = moisture < LOW
+    await send_pump(field, 'ON' if on else 'OFF')
+    # Tell the cloud, so the Operations page matches the device
+    await asyncio.to_thread(lambda: requests.post(CLOUD + '/operations/pump', timeout=5, json={
+        'field': field, 'action': 'start' if on else 'stop', 'mode': 'auto', 'by': 'Fog auto'}))
 
 
 def forward_to_cloud(reading):
@@ -50,6 +84,7 @@ def forward_to_cloud(reading):
 async def handle_device(websocket):
     print('Device connected')
     clients.add(websocket)
+    sync = asyncio.create_task(sync_device(websocket))
     try:
         async for message in websocket:
             try:
@@ -71,6 +106,7 @@ async def handle_device(websocket):
     except websockets.exceptions.ConnectionClosed:
         pass
     finally:
+        sync.cancel()
         clients.discard(websocket)
         print('Device disconnected')
 
@@ -80,7 +116,7 @@ def control():
     data = request.get_json(silent=True) or {}
     field = data.get('field')
     command = str(data.get('command', '')).upper()
-    if field not in modes or command not in ('ON', 'OFF', 'AUTO'):
+    if field not in modes or command not in ('ON', 'OFF', 'AUTO', 'MANUAL'):
         return jsonify({'error': 'field must be A-D; command ON, OFF or AUTO'}), 400
     if not clients:
         return jsonify({'error': 'No device connected'}), 503
@@ -90,8 +126,11 @@ def control():
         moisture = last_values.get(('soil_moisture', field))
         task = auto_control(field, moisture) if moisture is not None else None
     else:
-        modes[field] = 'MANUAL'
-        task = send_pump(field, command)
+        if command == 'MANUAL':
+            modes[field] = 'MANUAL'
+            task = None
+        else:
+            task = send_pump(field, command)
     if task:
         # Flask runs in another thread, so hand the send to the WebSocket loop
         asyncio.run_coroutine_threadsafe(task, loop).result(timeout=5)

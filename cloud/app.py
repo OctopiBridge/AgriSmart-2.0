@@ -93,6 +93,9 @@ app.register_blueprint(operations_bp)
 from insights import insights_bp
 app.register_blueprint(insights_bp)
 
+from sensor_mode import sensor_mode_bp
+app.register_blueprint(sensor_mode_bp)
+
 # Ensure database tables and defaults exist even when imported by WSGI/test runners.
 init_db()
 

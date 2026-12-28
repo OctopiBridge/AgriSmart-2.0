@@ -9,6 +9,9 @@ from db import get_db_connection
 from operations import apply_pump_action
 from thresholds_alerts import get_effective_thresholds
 
+# Irrigation decisions are made in the fog
+apply_pump_action = lambda *a, **k: None
+
 readings_bp = Blueprint('readings', __name__)
 
 # Allowed range for each sensor
@@ -241,7 +244,7 @@ def add_reading():
                    SET readings_json = ?, history_json = ?, last_seen = ?,
                        updated_at = CURRENT_TIMESTAMP
                    WHERE id = ?''',
-                (json.dumps(current_readings), json.dumps(history), last_seen, device_id),
+                (json.dumps(current_readings), json.dumps(history[-500:]), last_seen, device_id),
             )
         alert_ids = _process_reading_events(
             conn, sensor, field, value, device_id=device_id, reading_id=reading_cursor.lastrowid
