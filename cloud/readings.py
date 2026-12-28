@@ -37,6 +37,10 @@ def _process_reading_events(conn, sensor, field, value, device_id=None, reading_
     created_alerts = []
 
     def record_alert(category, severity, message, threshold_val, alert_value=None):
+        # One open alert per problem: skip if it has not been resolved yet
+        if conn.execute("SELECT 1 FROM alerts WHERE sensor_type = ? AND field_name = ? AND severity = ? "
+                        "AND status != 'resolved'", (sensor, field, severity)).fetchone():
+            return
         cursor = conn.execute(
             '''INSERT INTO alerts (sensor_type, field_name, category, severity, message, value, threshold_value)
                VALUES (?, ?, ?, ?, ?, ?, ?)''',

@@ -137,12 +137,26 @@ def control():
     return jsonify({'field': field, 'command': command, 'mode': modes[field]})
 
 
+async def handle_web(websocket):
+    """Manual readings from the web page travel over WebSocket too."""
+    async for message in websocket:
+        try:
+            data = json.loads(message)
+            reply = await asyncio.to_thread(lambda: requests.post(CLOUD_URL, json=data, timeout=5))
+            result = {'status': reply.status_code, 'body': reply.json()}
+        except (ValueError, requests.RequestException) as error:
+            result = {'status': 502, 'body': {'error': str(error)}}
+        print('Web reading:', message, '->', result['status'])
+        await websocket.send(json.dumps(result))
+
+
 async def main():
     global loop
     loop = asyncio.get_running_loop()
     threading.Thread(
         target=lambda: app.run(host='127.0.0.1', port=5000), daemon=True
     ).start()
+    await websockets.serve(handle_web, '127.0.0.1', 8766)
     async with websockets.serve(handle_device, '127.0.0.1', 8765):
         print('Fog WebSocket server on ws://127.0.0.1:8765')
         await asyncio.Future()

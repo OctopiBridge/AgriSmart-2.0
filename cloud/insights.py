@@ -89,3 +89,88 @@ def export():
 @insights_bp.route('/api/events')
 def events():
     return jsonify(recent_events(request.args.get('status', 'active')))
+
+
+@insights_bp.route('/api/analytics/detail')
+def analytics_detail():
+    hours, only = hours_arg(), request.args.get('field', '')
+    since, size = f'-{hours} hours', hours * 150
+    with closing(get_db_connection()) as conn:
+        names = field_names(conn)
+        rows = conn.execute(
+            "SELECT field_name f, sensor_type s, CAST(strftime('%s', created_at) AS INTEGER) / ? t, "
+            "AVG(value) a, MIN(value) lo, MAX(value) hi, SUM(value) total, COUNT(*) n, "
+            "strftime('%H', created_at, 'localtime') h FROM sensor_readings "
+            "WHERE created_at >= datetime('now', ?) GROUP BY f, s, t ORDER BY t", (size, since)).fetchall()
+
+        def pairs(sql, *args):
+            return {r[0]: r[1] for r in conn.execute(sql, args)}
+
+        all_fields = [r['name'] for r in conn.execute('SELECT name FROM fields ORDER BY id')]
+        letter = next((k for k, v in names.items() if v == only), only)
+        where = "created_at >= datetime('now', ?)" + (' AND field_name IN (?, ?)' if only else '')
+        args = (since, only, letter) if only else (since,)
+        events = pairs(f'SELECT category, COUNT(*) FROM alerts WHERE {where} GROUP BY 1', *args)
+        statuses = pairs(f'SELECT status, COUNT(*) FROM alerts WHERE {where} GROUP BY 1', *args)
+        devices = pairs("SELECT status, COUNT(*) FROM devices WHERE ? IN ('', field) GROUP BY 1", only)
+        irrigation = pairs(
+            "SELECT date(created_at), SUM(CAST(duration AS INTEGER)) FROM operations_history "
+            "WHERE duration LIKE '% min' AND created_at >= datetime('now', '-7 days') "
+            "AND (? = '' OR field_name = ? OR field_name LIKE ? || ' (%') GROUP BY 1", only, only, only)
+    buckets, moisture, motion, peak = {}, {}, {}, None
+    for r in rows:
+        name = names.get(r['f'], r['f'])
+        if only and name != only:
+            continue
+        sensor = r['s']
+        buckets.setdefault(sensor, {}).setdefault(r['t'], []).append((r['a'], r['n']))
+        if sensor == 'soil_moisture':
+            moisture.setdefault(name, {})[r['t']] = r['a']
+        elif sensor == 'motion':
+            motion[r['h']] = motion.get(r['h'], 0) + int(r['total'])
+        elif sensor == 'air_temperature' and (peak is None or r['hi'] > peak['value']):
+            peak = {'value': r['hi'], 'field': name}
+
+    def merged(sensor):
+        return [[t, round(sum(a * n for a, n in v) / sum(n for _, n in v), 1)]
+                for t, v in sorted(buckets.get(sensor, {}).items())]
+
+    light = merged('light')
+    latest = {n: round(v[max(v)], 1) for n, v in moisture.items()}
+    return jsonify({
+        'fields': all_fields,
+        'moisture': {n: [[t, round(v[t], 1)] for t in sorted(v)] for n, v in moisture.items()},
+        'latest': latest,
+        'average': round(sum(latest.values()) / len(latest), 1) if latest else None,
+        'peak': peak,
+        'sunHours': round(sum(1 for _, v in light if v > 10000) * size / 3600, 1),
+        'nutrients': {k: merged('soil_' + k) for k in ('nitrogen', 'phosphorus', 'potassium', 'ph')},
+        'temperature': merged('air_temperature'), 'light': light,
+        'motion': dict(sorted(motion.items())), 'events': events, 'statuses': statuses,
+        'devices': devices, 'irrigation': dict(sorted(irrigation.items()))})
+
+
+@insights_bp.route('/api/analytics/report')
+def analytics_report():
+    hours, only = hours_arg(), request.args.get('field', '')
+    since = f'-{hours} hours'
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(['hour', 'field', 'measure', 'average', 'minimum', 'maximum', 'count'])
+    with closing(get_db_connection()) as conn:
+        names = field_names(conn)
+        for r in conn.execute(
+                "SELECT strftime('%Y-%m-%d %H:00', created_at, 'localtime') h, field_name f, sensor_type s, "
+                "ROUND(AVG(value), 1), MIN(value), MAX(value), COUNT(*) FROM sensor_readings "
+                "WHERE created_at >= datetime('now', ?) GROUP BY h, f, s ORDER BY h, f, s", (since,)):
+            name = names.get(r['f'], r['f'])
+            if not only or name == only:
+                writer.writerow([r['h'], name, r['s'], *tuple(r)[3:]])
+        for r in conn.execute(
+                "SELECT strftime('%Y-%m-%d %H:00', created_at, 'localtime') h, field_name f, category c, "
+                "COUNT(*) n FROM alerts WHERE created_at >= datetime('now', ?) GROUP BY h, f, c", (since,)):
+            name = names.get(r['f'], r['f'])
+            if not only or name == only:
+                writer.writerow([r['h'], name, 'event: ' + r['c'], '', '', '', r['n']])
+    return Response(out.getvalue(), mimetype='text/csv',
+                    headers={'Content-Disposition': 'attachment; filename=analytics_report.csv'})
