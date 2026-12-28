@@ -4,6 +4,7 @@ import json
 import threading
 
 import requests
+import rules
 import websockets
 from flask import Flask, jsonify, request
 from flask_cors import CORS
@@ -103,15 +104,12 @@ async def handle_device(websocket):
                 continue
 
             # Filtering: send only changes (every motion detection counts)
-            if sensor == 'motion' and value:
-                asyncio.create_task(motion_response())
             key = (sensor, field)
             if last_values.get(key) != value or (sensor == 'motion' and value):
                 if await asyncio.to_thread(forward_to_cloud, reading):
                     last_values[key] = value
 
-            if sensor == 'soil_moisture' and modes.get(field) == 'AUTO':
-                await auto_control(field, value)
+            await rules.react(reading, clients, send_pump, motion_response, from_edge=True)
     except websockets.exceptions.ConnectionClosed:
         pass
     finally:
@@ -187,10 +185,10 @@ async def handle_web(websocket):
     async for message in websocket:
         try:
             data = json.loads(message)
-            if data.get('metric_key') == 'motionCount' and data.get('value'):
-                asyncio.create_task(motion_response())
             reply = await asyncio.to_thread(lambda: requests.post(CLOUD_URL, json=data, timeout=5))
             result = {'status': reply.status_code, 'body': reply.json()}
+            if reply.status_code == 201:
+                result['body']['fogActions'] = await rules.react(data, clients, send_pump, motion_response)
         except (ValueError, requests.RequestException) as error:
             result = {'status': 502, 'body': {'error': str(error)}}
         print('Web reading:', message, '->', result['status'])
