@@ -47,9 +47,22 @@ def irrigation_mode():
         row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'irrigationMode'").fetchone()
     mode = json.loads(row['value_json']) if row else 'MANUAL'
     if request.method == 'PUT':
-        for field in 'ABCD':
+        for field in 'ABCDEFGHIJ':
             try:
                 requests.put('http://127.0.0.1:5000/control', json={'field': field, 'command': mode}, timeout=3)
             except requests.RequestException as error:
                 print('Fog not reached:', error)
     return jsonify({'mode': mode})
+
+
+@sensor_mode_bp.route('/api/security-mode', methods=['GET', 'PUT'])
+def security_mode():
+    with closing(get_db_connection()) as conn, conn:
+        if request.method == 'PUT':
+            mode = (request.get_json(silent=True) or {}).get('mode')
+            if mode not in ('MANUAL', 'AUTO'):
+                return jsonify({'error': 'mode must be MANUAL or AUTO'}), 400
+            conn.execute("INSERT OR REPLACE INTO app_settings (key, value_json) "
+                         "VALUES ('securityMode', ?)", (json.dumps(mode),))
+        row = conn.execute("SELECT value_json FROM app_settings WHERE key = 'securityMode'").fetchone()
+    return jsonify({'mode': json.loads(row['value_json']) if row else 'MANUAL'})

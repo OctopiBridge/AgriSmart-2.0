@@ -16,7 +16,7 @@ CORS(app)
 
 clients = set()
 last_values = {}                        # (sensor, field) -> value
-modes = {f: 'MANUAL' for f in 'ABCD'}
+modes = {f: 'MANUAL' for f in 'ABCDEFGHIJ'}
 loop = None                             # the WebSocket event loop
 
 
@@ -43,7 +43,7 @@ CLOUD = CLOUD_URL.rsplit('/', 1)[0]
 def load_setup():
     """Get registered devices and irrigation mode from the cloud."""
     fields = requests.get(CLOUD + '/fields', timeout=5).json()
-    letters = {f['name']: l for l, f in zip('ABCD', sorted(fields, key=lambda f: f['id']))}
+    letters = {f['name']: l for l, f in zip('ABCDEFGHIJ', sorted(fields, key=lambda f: f['id']))}
     mode = requests.get(CLOUD + '/irrigation-mode', timeout=5).json()['mode']
     devices = [{'id': d['id'], 'field': letters.get(d['field'], ''), 'metrics': list(d['readings'])}
                for d in requests.get(CLOUD + '/devices', timeout=5).json() if d['status'] == 'Active']
@@ -87,6 +87,13 @@ async def handle_device(websocket):
     sync = asyncio.create_task(sync_device(websocket))
     try:
         async for message in websocket:
+            if message.startswith('{"tank"'):
+                url = CLOUD_URL.rsplit('/', 1)[0] + '/operations/tank-level'
+                try:
+                    await asyncio.to_thread(requests.post, url, json=json.loads(message), timeout=5)
+                except requests.RequestException as error:
+                    print('Cloud error:', error)
+                continue
             try:
                 reading = json.loads(message)
                 sensor, field = reading['sensor'], reading['field']
@@ -96,6 +103,8 @@ async def handle_device(websocket):
                 continue
 
             # Filtering: send only changes (every motion detection counts)
+            if sensor == 'motion' and value:
+                asyncio.create_task(motion_response())
             key = (sensor, field)
             if last_values.get(key) != value or (sensor == 'motion' and value):
                 if await asyncio.to_thread(forward_to_cloud, reading):
@@ -137,17 +146,69 @@ def control():
     return jsonify({'field': field, 'command': command, 'mode': modes[field]})
 
 
+HOLD = 20  # seconds the floodlight and alarm stay on after motion
+security = {'until': 0, 'running': False}
+
+
+def cloud_post(path, body):
+    requests.post(CLOUD_URL.rsplit('/', 1)[0] + path, json=body, timeout=5)
+
+
+def set_security(on):
+    cloud_post('/operations/light', {'light': on})
+    cloud_post('/operations/alarm', {'status': 'Triggered' if on else 'Armed, idle'})
+
+
+async def motion_response():
+    url = CLOUD_URL.rsplit('/', 1)[0] + '/security-mode'
+    try:
+        mode = (await asyncio.to_thread(requests.get, url, timeout=5)).json()['mode']
+        if mode != 'AUTO':
+            return
+        security['until'] = asyncio.get_running_loop().time() + HOLD
+        if security['running']:
+            return
+        security['running'] = True
+        try:
+            print('Motion: floodlight and alarm ON')
+            await asyncio.to_thread(set_security, True)
+            while asyncio.get_running_loop().time() < security['until']:
+                await asyncio.sleep(1)
+            await asyncio.to_thread(set_security, False)
+            print('Area quiet: floodlight and alarm OFF')
+        finally:
+            security['running'] = False
+    except (requests.RequestException, ValueError, KeyError) as error:
+        print('Security failed:', error)
+
+
 async def handle_web(websocket):
     """Manual readings from the web page travel over WebSocket too."""
     async for message in websocket:
         try:
             data = json.loads(message)
+            if data.get('metric_key') == 'motionCount' and data.get('value'):
+                asyncio.create_task(motion_response())
             reply = await asyncio.to_thread(lambda: requests.post(CLOUD_URL, json=data, timeout=5))
             result = {'status': reply.status_code, 'body': reply.json()}
         except (ValueError, requests.RequestException) as error:
             result = {'status': 502, 'body': {'error': str(error)}}
         print('Web reading:', message, '->', result['status'])
         await websocket.send(json.dumps(result))
+
+
+@app.route('/actuator', methods=['PUT'])
+def actuator():
+    data = request.get_json(silent=True) or {}
+    message = json.dumps({'actuator': data.get('name'), 'on': bool(data.get('on'))})
+    if not clients:
+        return jsonify({'error': 'No device connected'}), 503
+
+    async def send():
+        for ws in list(clients):
+            await ws.send(message)
+    asyncio.run_coroutine_threadsafe(send(), loop).result(timeout=5)
+    return jsonify({'success': True})
 
 
 async def main():
