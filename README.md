@@ -1,19 +1,28 @@
 # AgriSmart 2.0
 
-Smart Agriculture and Precision Farming Management System, built for EEI5376 Embedded Systems and IoT. Sensors and pumps are **simulated**.
+Smart Agriculture and Precision Farming Management System, built for EEI5376 Embedded Systems and IoT. Sensors, pumps and other actuators are **simulated**.
 
 ## Architecture
 
 ```
-edge/edge_simulator.py  <-- WebSocket (8765) -->  fog/fog_server.py  -- REST -->  cloud/app.py (5001)
-                                                  fog HTTP (5000)   <-- REST --  cloud/app.py
+ EDGE                          FOG                                CLOUD
+ edge/edge_simulator.py <-WS 8765-> fog/fog_server.py <-REST-> cloud/app.py (5001)
+                                    fog/rules.py
+ Browser (simulator page) <-WS 8766-> fog        Browser (portal pages) <-REST-> cloud
 ```
 
 | Layer | Program | Job |
 |---|---|---|
-| Edge | `edge/edge_simulator.py` | Sends simulated readings every 5 seconds and obeys pump commands |
-| Fog | `fog/fog_server.py` | Forwards changed readings to the cloud and sends pump commands |
-| Cloud | `cloud/app.py` | Web pages, API, database, alerts and analytics |
+| Edge | `edge/edge_simulator.py` | Sends readings and tank level every 5 seconds; obeys pump and actuator commands |
+| Fog | `fog/fog_server.py`, `fog/rules.py` | Forwards changed readings, applies thresholds, controls pumps and security |
+| Cloud | `cloud/app.py` | Web pages, API, SQLite database, alerts and analytics |
+
+| Port | Used for |
+|---|---|
+| 5001 | Cloud web pages and REST API |
+| 5000 | Fog HTTP (`/control`, `/actuator`) |
+| 8765 | WebSocket: edge to fog |
+| 8766 | WebSocket: browser manual readings to fog |
 
 ## Requirements
 
@@ -31,7 +40,7 @@ Linux or macOS:
 ```bash
 python3 -m venv venv
 source venv/bin/activate
-pip install -r requirements.txt websockets requests
+pip install -r requirements.txt
 ```
 
 Windows (Command Prompt):
@@ -39,7 +48,7 @@ Windows (Command Prompt):
 ```bat
 python -m venv venv
 venv\Scripts\activate
-pip install -r requirements.txt websockets requests
+pip install -r requirements.txt
 ```
 
 ## Run
@@ -52,13 +61,19 @@ python fog/fog_server.py
 python edge/edge_simulator.py
 ```
 
-Open http://localhost:5001/login.html. The database is created automatically with sample fields and devices. Press `Ctrl+C` to stop a program.
+Open http://localhost:5001/login.html and register an account. The database is created automatically with sample fields and devices. Press `Ctrl+C` to stop a program.
 
-If the login page does not let you register, create a test account (Linux or macOS) while `app.py` is running:
+## Modes
 
-```bash
-curl -X POST http://localhost:5001/api/register -H "Content-Type: application/json" -d '{"username":"demo","password":"demo1234","email":"demo@example.com"}'
-```
+All three start in **Manual**.
+
+| Setting | Where | Automatic behaviour |
+|---|---|---|
+| Input source: *Edge simulator* | Sensor Simulator page | The cloud accepts edge readings. In Manual they are ignored. |
+| Irrigation: *Auto* | Operations page | The fog starts and stops pumps from soil moisture |
+| Security: *Auto (on motion)* | Operations page | Motion turns on the floodlight and alarm for 20 seconds |
+
+In irrigation Auto, a pump starts when moisture is at or below the low threshold (30% by default) and stops 30 points higher, capped at the high threshold. Field and sensor overrides apply.
 
 ## Pages
 
@@ -71,49 +86,50 @@ curl -X POST http://localhost:5001/api/register -H "Content-Type: application/js
 | Analytics and CSV export | `analytics.html` |
 | Operations | `operations.html` |
 | Sensor simulator and thresholds | `simulator.html` |
-| Settings | `settings.html` |
+| User guide | `settings.html` |
 
-## Pump control
-
-The Start and Stop buttons on the Operations page send commands through the fog to the simulator. You can also control the fog directly (Linux or macOS):
+## Direct fog control (Linux or macOS)
 
 ```bash
-curl -X PUT http://localhost:5000/control -H "Content-Type: application/json" -d '{"field":"A","command":"AUTO"}'
+curl -X PUT http://localhost:5000/control -H "Content-Type: application/json" -d '{"field":"A","command":"ON"}'
 ```
 
-`command` is `ON`, `OFF` or `AUTO`. In `AUTO`, the pump starts below 30% soil moisture and stops above 60%. Fields `A` to `D` are the first four registered fields.
+`command` is `ON`, `OFF`, `AUTO` or `MANUAL`. Fields are lettered `A` to `J` in the order they were registered.
 
 ## Sample history (optional)
-
-To add 7 days of simulated hourly data, if `cloud/seed_history.py` is present:
 
 ```bash
 cd cloud
 python seed_history.py
 ```
 
-This replaces each device's current history and latest readings.
+Adds 7 days of simulated hourly data and replaces each device's current history and latest readings.
 
 ## Demo checklist
 
 1. Start the three programs and log in.
-2. Press **Start** on a field and show `Command received` in the simulator terminal.
-3. Press **Stop**.
-4. Show a new alert on the Event Processing page and acknowledge it.
-5. Show the Analytics page and export the CSV.
+2. On the Sensor Simulator page, set **Input source** to *Edge simulator*.
+3. On the Operations page, press **Start** on a field and show `Command received` in the edge terminal. Press **Stop**.
+4. Set **Irrigation** to *Auto* and watch a pump start when moisture falls.
+5. Set **Input source** back to *Manual*, send *Dry soil 15%*, and acknowledge the alert on the Event Processing page.
+6. Show the Analytics page and export the CSV.
 
 ## Troubleshooting
 
 - **Cannot connect:** check that all three programs are still running.
+- **Edge readings do not appear:** set **Input source** to *Edge simulator*.
 - **`ModuleNotFoundError`:** activate the virtual environment and run the install command again.
-- **Pump stops by itself:** the cloud stops irrigation above the high moisture threshold (90% by default). Refresh the Operations page.
+- **Pump will not start:** the tank is below 20%.
 
 ## Known limitations
 
-- The Operations page has no Auto/Manual switch yet, and does not show changes made directly on the fog.
-- The browser Sensor Simulator sends to the cloud directly, not over WebSocket. Use `edge_simulator.py` to demonstrate WebSocket.
-- The API has no server-side login check, so run it only on a trusted computer or network.
-- This uses development servers and is not ready for production.
+- Portal pages and fog-to-cloud traffic use REST. WebSocket is used between edge and fog, and for browser manual readings.
+- The fog and edge connect over `127.0.0.1`, so they run on one computer.
+- After a manual stop, irrigation Auto may not restart that pump straight away.
+- Only fields `A` to `J` can be controlled.
+- The API has no server-side login check and runs in debug mode, so use it only on a trusted computer.
+- Some tests in `cloud/tests` currently fail.
+- The in-app user guide is out of date for Analytics and Operations.
 
 ## Licence
 
